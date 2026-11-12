@@ -150,14 +150,13 @@ int main(int argc, char *argv[]) {
       } else if (key == "q" || key == "Q" || key[0] == '\033') {
         fflush(stdin);
         std::string confirm;
-        print("\nConfirm exit [Y/n]?: ");
+        print("\nConfirm exit [y/N]?: ");
         std::getline(std::cin, confirm);
 
-        if (funcs::lowercase(confirm) == "n") {
-          continue;
+        if (funcs::lowercase(confirm) == "y") {
+          running = false;
         }
 
-        running = false;
       }
 
       // ACTION: Selection
