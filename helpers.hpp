@@ -1,265 +1,446 @@
+// helpers.hpp
+
 #pragma once
 
+#include "ClipBoard.hpp"
 #include "declarations.hpp"
 #include "libutils/CLIParser.hpp"
 #include "libutils/File.hpp"
-#include "libutils/Log.hpp"
 #include "libutils/color.hpp"
-#include "libutils/funcs.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <csignal>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <string_view>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+// ──────────────────────────────  Terminal  ──────────────────────────────
+
+inline termios g_cooked_terminal{}; // how the shell lent it to us
+
+// RAII: no matter how we leave (return, exception), the terminal comes back
+struct TerminalGuard {
+  TerminalGuard() {
+    tcgetattr(STDIN_FILENO, &g_cooked_terminal);
+    funcs::alternativeTerminal();
+  }
+  ~TerminalGuard() {
+    funcs::restoreTerminal();
+    std::cout.flush();
+  }
+  TerminalGuard(const TerminalGuard &) = delete;
+  TerminalGuard &operator=(const TerminalGuard &) = delete;
+};
+
+// Only async-signal-safe calls allowed in here: no cout, no sleep, no exit()
+inline void SIGINT_handle(int) {
+  tcsetattr(STDIN_FILENO, TCSANOW, &g_cooked_terminal);
+  constexpr char bye[] = "\033[0m\033[?1049l\nInterrupted.\n";
+  if (write(STDOUT_FILENO, bye, sizeof bye - 1) < 0) { /* nobody to tell */
+  }
+  _exit(130);
+}
+
+inline void clearScreen() { print("\033[2J\033[3J\033[H"); } // no system()
+
+inline std::string prompt(const std::string &label) {
+  print(label);
+  std::cout.flush();
+  std::string line;
+  if (!std::getline(std::cin, line)) { // Ctrl+D: treat as "never mind"
+    std::cin.clear();
+    std::clearerr(stdin);
+    return "";
+  }
+  return line;
+}
+
+inline void waitKey(const std::string &message = "") {
+  print(message);
+  std::cout.flush();
+  funcs::getKeyPress();
+}
+
+// ──────────────────────────────  Processes  ─────────────────────────────
+
+// No shell involved, so a file called `$(rm -rf ~).mp3` is just a weird name.
+// Returns the exit code (127: couldn't start, 128+N: killed by signal N).
+inline int run(std::vector<std::string> args) {
+  std::vector<char *> argv;
+  for (std::string &a : args)
+    argv.push_back(a.data());
+  argv.push_back(nullptr); // execvp's "the end"
+
+  std::cout.flush(); // or the child inherits our unflushed text
+
+  // Ctrl+C belongs to the child while it runs (same deal system() gives you)
+  const auto previous = std::signal(SIGINT, SIG_IGN);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    std::signal(SIGINT, SIG_DFL);
+    execvp(argv[0], argv.data());
+    _exit(127); // only reached if exec failed
+  }
+
+  int status = 0;
+  const bool waited = pid > 0 && waitpid(pid, &status, 0) == pid;
+  std::signal(SIGINT, previous);
+  if (!waited)
+    return 127;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+inline void termuxSendToast(const std::string &message) {
+  run({"termux-toast", "-s", "-g", "top", "-b", "#33FFFFFF", "-c", "yellow",
+       message});
+}
+
+inline void termuxShareFile(const std::string &filename) {
+  run({"termux-share", "-a", "send", filename});
+}
+
+// ───────────────────────────────  Media  ────────────────────────────────
+
+inline constexpr std::array<std::string_view, 8> VIDEO_EXTENSIONS{
+    {".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".mpeg"}};
+inline constexpr std::array<std::string_view, 8> AUDIO_EXTENSIONS{
+    {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma", ".aiff"}};
+
+// a template instead of `const auto &`: that spelling is C++20
+template <size_t N>
+inline bool hasExtension(const fs::path &file,
+                         const std::array<std::string_view, N> &list) {
+  const std::string ext = funcs::lowercase(file.extension().string());
+  return std::find(list.begin(), list.end(), std::string_view(ext)) !=
+         list.end();
+}
+
+inline bool isVideoFile(const fs::path &f) {
+  return hasExtension(f, VIDEO_EXTENSIONS);
+}
+inline bool isMediaFile(const fs::path &f) {
+  return isVideoFile(f) || hasExtension(f, AUDIO_EXTENSIONS);
+}
+
+struct Media {
+  fs::path path;
+  fs::file_time_type mtime; // asked once, remembered forever
+  std::string key;          // lowercase file name, for sorting
+};
+
+// absolute, no "..", no trailing slash: one spelling per path
+inline std::string cleanPath(const fs::path &p) {
+  std::string s = fs::absolute(p).lexically_normal().string();
+  while (s.size() > 1 && s.back() == '/')
+    s.pop_back();
+  return s;
+}
+
+// A hand-rolled walk: an unreadable folder costs you that folder, not the app.
+// Symlinked folders are not followed, so loops can't trap us.
+inline std::vector<Media> scanMedia(const Paths &paths) {
+  std::set<std::string> excluded;
+  for (const std::string &line : File::readfile(paths.exception_list))
+    excluded.insert(cleanPath(line));
+
+  std::vector<Media> found;
+  std::vector<fs::path> todo{paths.home_dir};
+
+  while (!todo.empty()) {
+    const fs::path dir = std::move(todo.back());
+    todo.pop_back();
+
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const fs::directory_entry &entry = *it;
+      if (excluded.count(entry.path().string()))
+        continue;
+
+      std::error_code bad;
+      if (entry.is_directory(bad)) {
+        if (!entry.is_symlink(bad))
+          todo.push_back(entry.path());
+      } else if (isMediaFile(entry.path()) && entry.is_regular_file(bad)) {
+        const auto mtime = entry.last_write_time(bad);
+        if (!bad)
+          found.push_back({entry.path(), mtime,
+                           funcs::lowercase(entry.path().filename().string())});
+      }
+    }
+  }
+  return found;
+}
+
+// ──────────────────────────────  Browser  ───────────────────────────────
+
+// `library` is the single source of truth. `view` only holds indices into it,
+// so search / sort / latest can never get names and paths out of step.
+struct Browser {
+  std::vector<Media> library;
+  std::vector<size_t> view;
+  size_t selected = 0;
+  size_t top = 0; // first visible row. The bottom is derived, never stored
+  bool alpha = false;
+
+  void sortView() { // stable, so equal keys keep a predictable order
+    std::stable_sort(view.begin(), view.end(), [&](size_t a, size_t b) {
+      const Media &x = library[a], &y = library[b];
+      return alpha ? x.key < y.key : x.mtime > y.mtime; // else: newest first
+    });
+  }
+
+  void showAll() {
+    view.resize(library.size());
+    std::iota(view.begin(), view.end(), size_t{0});
+    sortView();
+    selected = top = 0;
+  }
+
+  void search(const std::string &needle, const fs::path &root) {
+    view.clear();
+    for (size_t i = 0; i < library.size(); i++) {
+      // relative to root, so searching "home" doesn't match everything
+      const std::string name = library[i].path.lexically_relative(root);
+      if (funcs::hasSequence(funcs::lowercase(name), needle))
+        view.push_back(i);
+    }
+    sortView();
+    selected = top = 0;
+  }
+
+  // shows exactly these paths, in this order
+  void showOnly(const std::vector<std::string> &paths) {
+    std::map<std::string, size_t> where;
+    for (size_t i = 0; i < library.size(); i++)
+      where[library[i].path.string()] = i;
+
+    view.clear();
+    for (const std::string &p : paths)
+      if (const auto it = where.find(p); it != where.end())
+        view.push_back(it->second);
+    selected = top = 0;
+  }
+
+  // nullptr when there's nothing to act on: check once, crash never
+  const Media *current() const {
+    return selected < view.size() ? &library[view[selected]] : nullptr;
+  }
+
+  void forgetCurrent() {
+    if (!current())
+      return;
+    const size_t gone = view[selected];
+    library.erase(library.begin() + static_cast<std::ptrdiff_t>(gone));
+    view.erase(view.begin() + static_cast<std::ptrdiff_t>(selected));
+    for (size_t &i : view)
+      i -= (i > gone); // the hole closes (bool moonlighting as 0 or 1)
+  }
+
+  void move(int direction) { // -1 up, +1 down, wraps around
+    if (const size_t n = view.size())
+      selected = (selected + (direction < 0 ? n - 1 : 1)) % n;
+  }
+
+  void page(int direction, size_t rows) {
+    if (view.empty())
+      return;
+    if (direction < 0) {
+      selected -= std::min(selected, rows);
+      top -= std::min(top, rows);
+    } else {
+      selected = std::min(selected + rows, view.size() - 1);
+      top += rows;
+    }
+  }
+
+  // the ONLY place that keeps selected/top legal. Call before drawing.
+  void follow(size_t rows) {
+    const size_t n = view.size();
+    selected = std::min(selected, n ? n - 1 : 0);
+    top = std::min(top, selected);
+    if (selected >= top + rows)
+      top = selected - rows + 1;
+    top = std::min(top, n > rows ? n - rows : 0);
+  }
+};
+
+// ─────────────────────────────  Latest media  ───────────────────────────
+
+// each line: <path> DELIM <times played>. Junk lines are skipped, not fatal.
+inline std::map<std::string, size_t> readPlayCounts(const fs::path &file) {
+  std::map<std::string, size_t> plays;
+  for (const std::string &line : File::readfile(file)) {
+    const size_t cut = line.rfind(DELIM);
+    if (cut == std::string::npos)
+      continue;
+    size_t count = 0;
+    const char *last = line.data() + line.size();
+    const auto [end, ec] = std::from_chars(line.data() + cut + 1, last, count);
+    if (ec == std::errc{} && end == last)
+      plays[line.substr(0, cut)] = count;
+  }
+  return plays;
+}
+
+// most played first
+inline std::vector<std::pair<std::string, size_t>>
+byPlayCount(const std::map<std::string, size_t> &plays) {
+  std::vector<std::pair<std::string, size_t>> items(plays.begin(), plays.end());
+  std::stable_sort(items.begin(), items.end(),
+                   [](const auto &a, const auto &b) { return a.second > b.second; });
+  return items;
+}
+
+inline void addToLatestMedia(const Paths &paths, const std::string &file) {
+  auto plays = readPlayCounts(paths.latest_media);
+  plays[file]++;
+
+  std::vector<std::string> result;
+  for (const auto &[path, count] : byPlayCount(plays)) {
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec))
+      result.push_back(path + DELIM + std::to_string(count));
+  }
+  File::writefile(paths.latest_media, result);
+}
+
+// ──────────────────────────────  UI pieces  ─────────────────────────────
 
 inline std::string quickTime() {
-  const auto now = std::chrono::system_clock::now();
-  const std::time_t time = std::chrono::system_clock::to_time_t(now);
-  const std::tm tm = *std::localtime(&time);
-
+  const std::time_t now = std::time(nullptr);
   std::ostringstream oss;
-  oss << std::put_time(&tm, "%I:%M %p");
+  oss << std::put_time(std::localtime(&now), "%I:%M %p");
   return oss.str();
 }
 
-inline void printLogo(Globals &g) {
-  std::string time_hours_mins = quickTime();
-
+inline void printLogo() {
   print(color::A_BOLD);
-  funcs::printLeftMiddleRight(g.VERSION, "Mediaplayer Settings",
-                              time_hours_mins);
-  print(color::A_RESET);
-
-  print(color::A_RESET, "\n");
-
-  std::cout.flush();
+  funcs::printLeftMiddleRight(Globals::VERSION, "Mediaplayer Settings",
+                              quickTime());
+  print(color::A_RESET, '\n');
 }
 
-inline void settingsMenu(Globals &globals) {
-  printLogo(globals);
+// Counts UTF-8 characters instead of bytes, and never cuts one in half.
+// (double-width glyphs like CJK/emoji still count as one)
+inline std::string trimStr(std::string text, size_t used) {
+  // a file name must not be able to send escape codes to your terminal
+  std::replace_if(
+      text.begin(), text.end(),
+      [](unsigned char c) { return c < 32 || c == 127; }, '?');
 
-  print("\n", color::TXT_GREEN, color::A_BOLD, "Settings Menu", color::A_RESET,
-        "\n\n");
-  print(color::TXT_YELLOW, "1) ", color::TXT_CYAN,
-        "Set columns = ", globals.settings.columns, color::A_RESET, '\n');
-  print(color::TXT_YELLOW, "2) ", color::TXT_CYAN,
-        "Audio only = ", std::boolalpha, globals.settings.is_audio_only,
-        color::A_RESET, '\n');
-  print(color::TXT_YELLOW, "3) ", color::TXT_CYAN, "Clear latest media history",
-        color::A_RESET, '\n');
+  const size_t width = funcs::getTerminalWidth();
+  const size_t room = width > used + 1 ? width - used - 1 : 0;
+  // continuation bytes look like 10xxxxxx; everything else starts a character
+  const auto starts = [](unsigned char c) { return (c & 0xC0) != 0x80; };
 
-  print("\n");
-
-  print(color::TXT_YELLOW, ",) ", color::TXT_CYAN, "Go Back", color::A_RESET,
-        '\n');
-
-  print(color::TXT_BLUE, "\nSelect option:", color::A_RESET, " _");
-
-  std::string option = funcs::getKeyPress();
-  parseSettingsMenuOption(globals, option);
-}
-
-inline void parseSettingsMenuOption(Globals &globals,
-                                    const std::string &option_str) {
-
-  if (option_str == "1") {
-    setColumns(globals);
-  } else if (option_str == "2") {
-    globals.settings.loadOrCreate(globals.paths.settings);
-    globals.settings.is_audio_only = !globals.settings.is_audio_only;
-    globals.settings.save(globals.paths.settings);
-  } else if (option_str == "3") {
-    File::writefile(globals.paths.latest_media, {});
-    print("\nCleared latest media file.\n");
-    funcs::getKeyPress();
-  } else if (option_str == ",") {
-    globals.ui_state = UI_State::MAIN_MENU;
-  }
-}
-
-inline void setColumns(Globals &globals) {
-  globals.settings.loadOrCreate(globals.paths.settings);
-
-  print("\n");
-
-  print("\nNew max column number:\n> ", color::A_ITALIC);
-  std::string column;
-  std::cin >> column;
-  std::cin.ignore();
-  print(color::A_RESET);
-
-  size_t amount;
-  try {
-    amount = std::stoul(column);
-  } catch (...) {
-    Log::warn("Failed operation.");
-    funcs::getKeyPress();
-    return;
-  }
-
-  if ((int)amount <= 0) {
-    Log::info("Canceled operation.");
-    funcs::getKeyPress();
-    return;
-  }
-
-  globals.settings.columns = amount;
-
-  globals.settings.save(globals.paths.settings);
-}
-
-inline void addToLatestMedia(Globals &globals, const std::string &file) {
-  std::map<std::string, size_t> media_plays; // media : times played
-  std::vector<std::string> latest_media_content =
-      File::readfile(globals.paths.latest_media);
-
-  for (const std::string &line : latest_media_content) {
-    std::vector<std::string> pair =
-        funcs::split(line, 0x1F); // media : times its been played
-    media_plays[pair[0]] = std::stoul(pair[1]);
-  }
-  media_plays[file]++;
-
-  // copy the map :3
-  std::vector<std::pair<std::string, size_t>> items(media_plays.begin(),
-                                                    media_plays.end());
-
-  std::sort(items.begin(), items.end(),
-            [](auto &a, auto &b) { return a.second > b.second; });
-
-  std::vector<std::string> result;
-  result.reserve(media_plays.size()); // optional but nice
-
-  for (const auto &pair : items) {
-    const std::string &key = pair.first;
-    size_t value = pair.second;
-    if (File::isfile(key)) {
-      result.push_back(key + globals.delimiter + std::to_string(value));
-    }
-  }
-
-  File::writefile(globals.paths.latest_media, result);
-}
-
-inline void assignPaths(Globals &globals) {
-  globals.paths.mediaplayer_dir =
-      fs::path(globals.paths.home_dir) / "mediaplayer";
-
-  globals.paths.exception_list =
-      fs::path(globals.paths.mediaplayer_dir) / "exception-list";
-  globals.paths.history = fs::path(globals.paths.mediaplayer_dir) / "history";
-  globals.paths.latest_media =
-      fs::path(globals.paths.mediaplayer_dir) / "latest-media";
-  globals.paths.settings =
-      fs::path(globals.paths.mediaplayer_dir) / "settings.json";
-}
-
-inline void createFiles(const Globals &globals) {
-  if (!File::isdirectory(globals.paths.mediaplayer_dir)) {
-    std::string path = globals.paths.mediaplayer_dir;
-    File::createdir(path);
-
-    Log::debug("Successfully created '" + path + "'");
-  }
-
-  if (!File::isfile(globals.paths.exception_list)) {
-    std::string fp = globals.paths.exception_list;
-    File::createfile(fp);
-    Log::debug("Successfully created '" + fp + "'");
-  }
-
-  if (!File::isfile(globals.paths.history)) {
-    std::string fp = globals.paths.history;
-    File::createfile(fp);
-    Log::debug("Successfully created '" + fp + "'");
-  }
-
-  if (!File::isfile(globals.paths.latest_media)) {
-    std::string fp = globals.paths.latest_media;
-    File::createfile(fp);
-    Log::debug("Successfully created '" + fp + "'");
-  }
-}
-
-inline void parseArgs(CLIParser &parser, Globals &globals) {
-  const std::string program_name = fs::absolute(parser.getArg(0));
-  auto printHelp = [&program_name]() {
-    print("Usage:\n");
-    print(program_name, "           start program at $HOME\n");
-    print(program_name, " <PATH>    specify custom home directory\n");
-    print(program_name, " -v        to show version number\n");
-  };
-
-  int argc = parser.getArgc();
-  if (argc == 2 && parser.hasFlag("-v")) {
-    std::cout << "Mediaplayer version " << globals.VERSION << std::endl;
-    exit(EXIT_SUCCESS);
-  } else if (parser.hasFlag("-h") || parser.hasFlag("--help") ||
-             parser.getArgc() > 2) {
-    printHelp();
-    exit(EXIT_SUCCESS);
-  }
-  if (argc == 1) {
-    const char *home_dir = getenv("HOME");
-    if (!home_dir) {
-      funcs::restoreTerminal();
-      Log::error(true, "Couldn't find the home directory.");
-    }
-    globals.paths.home_dir = home_dir;
-  } else {
-    globals.paths.home_dir = parser.getArg(1);
-    if (!File::isdirectory(globals.paths.home_dir)) {
-      funcs::restoreTerminal();
-      Log::error(true, "'", globals.paths.home_dir,
-                 "' is not a directory. Exiting program");
-    }
-  }
-}
-
-inline bool isMediaFile(const std::string &filename) {
-  static const std::vector<std::string> VIDEO_EXTENSIONS = {
-      ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".mpeg"};
-  static const std::vector<std::string> AUDIO_EXTENSIONS = {
-      ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma", ".aiff"};
-
-  std::string ext = File::getExtension(filename);
-  std::transform(ext.begin(), ext.end(), ext.begin(),
-                 ::tolower); // Convert to lowercase
-  return std::find(VIDEO_EXTENSIONS.begin(), VIDEO_EXTENSIONS.end(), ext) !=
-             VIDEO_EXTENSIONS.end() ||
-         std::find(AUDIO_EXTENSIONS.begin(), AUDIO_EXTENSIONS.end(), ext) !=
-             AUDIO_EXTENSIONS.end();
-}
-
-inline bool isVideoFile(const std::string &filename) {
-  static const std::vector<std::string> VIDEO_EXTENSIONS = {
-      ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".mpeg"};
-
-  std::string ext = File::getExtension(filename);
-  std::transform(ext.begin(), ext.end(), ext.begin(),
-                 ::tolower); // Convert to lowercase
-  return std::find(VIDEO_EXTENSIONS.begin(), VIDEO_EXTENSIONS.end(), ext) !=
-         VIDEO_EXTENSIONS.end();
-}
-
-inline std::string trimStr(std::string text, size_t i_width) {
-  size_t WIDTH = funcs::getTerminalWidth(); // removed -5
-  if (text.length() + i_width < WIDTH)
+  if (static_cast<size_t>(std::count_if(text.begin(), text.end(), starts)) <=
+      room)
     return text;
-  // if (text.length() + i_width  + 1 == WIDTH) return text.substr(0, WIDTH - 4
-  // - i_width) + "··";
-  return text.substr(0, WIDTH - 3 - i_width) + "··";
+
+  const size_t keep = room > 2 ? room - 2 : 0;
+  size_t cut = 0;
+  for (size_t seen = 0; cut < text.size(); cut++)
+    if (starts(static_cast<unsigned char>(text[cut])) && ++seen > keep)
+      break;
+  return text.substr(0, cut) + "··";
 }
 
-inline void SIGINT_handle(int) {
-  print(color::A_RESET);
-  funcs::printTimed("\nReceived interruption signal. ABORTING\n", 10, 500);
-  funcs::restoreTerminal();
-  exit(0);
+inline void setColumns(Globals &g) {
+  const std::string input = prompt("\n\nNew max column number:\n> ");
+
+  size_t amount = 0;
+  const char *last = input.data() + input.size();
+  const auto [end, ec] = std::from_chars(input.data(), last, amount);
+
+  // from_chars: no exceptions, no sneaky "-1", no accepting "12abc"
+  if (ec != std::errc{} || end != last || amount < 1 ||
+      amount > Settings::MAX_COLUMNS) {
+    waitKey("Canceled: enter a number from 1 to 1000.");
+    return;
+  }
+
+  g.settings.columns = amount;
+  g.settings.save(g.paths.settings);
 }
 
-inline void termuxSendToast(std::string message) {
-  std::string command =
-      "termux-toast -s -g top -b \"#33FFFFFF\" -c yellow \"" + message + "\"";
-  system(command.c_str());
+inline void settingsMenu(Globals &g) {
+  using namespace color;
+  printLogo();
+
+  print("\n", TXT_GREEN, A_BOLD, "Settings Menu", A_RESET, "\n\n");
+  const auto item = [](const char *key, const auto &...text) {
+    print(TXT_YELLOW, key, ") ", TXT_CYAN, text..., A_RESET, '\n');
+  };
+  item("1", "Set columns = ", g.settings.columns);
+  item("2", "Audio only = ", g.settings.is_audio_only ? "true" : "false");
+  item("3", "Clear latest media history");
+  print('\n');
+  item(",", "Go Back");
+
+  print(TXT_BLUE, "\nSelect option:", A_RESET, " _");
+  std::cout.flush();
+
+  const std::string option = funcs::getKeyPress();
+  if (option == "1") {
+    setColumns(g);
+  } else if (option == "2") {
+    g.settings.is_audio_only = !g.settings.is_audio_only;
+    g.settings.save(g.paths.settings);
+  } else if (option == "3") {
+    File::writefile(g.paths.latest_media, {});
+    waitKey("\nCleared latest media file.\n");
+  } else if (option == ",") {
+    g.ui_state = UI_State::MAIN_MENU;
+  }
 }
 
-inline void termuxShareFile(std::string filename) {
-  std::string command = "termux-share -a send \"" + filename + "\"";
-  system(command.c_str());
+// ───────────────────────────────  Startup  ──────────────────────────────
+
+inline void assignPaths(Paths &p) {
+  p.mediaplayer_dir = p.home_dir / "mediaplayer";
+  p.exception_list = p.mediaplayer_dir / "exception-list";
+  p.history = p.mediaplayer_dir / "history";
+  p.latest_media = p.mediaplayer_dir / "latest-media";
+  p.settings = p.mediaplayer_dir / "settings.json";
+}
+
+inline void createFiles(const Paths &p) {
+  fs::create_directories(p.mediaplayer_dir); // throws with a readable message
+  for (const fs::path *file : {&p.exception_list, &p.history, &p.latest_media})
+    std::ofstream{*file, std::ios::app}; // creates if missing, never truncates
+}
+
+// nullopt = carry on; a number = exit with that code
+inline std::optional<int> parseArgs(const CLIParser &parser, Paths &paths) {
+  const int argc = parser.getArgc();
+
+  if (argc == 2 && parser.hasFlag("-v")) {
+    print("Mediaplayer version ", Globals::VERSION, '\n');
+    return 0;
+  }
+  if (argc > 2 || parser.hasFlag("-h") || parser.hasFlag("--help")) {
+    const std::string name = parser.getArg(0);
+    print("Usage:\n");
+    print(name, "           start program at $HOME\n");
+    print(name, " <PATH>    specify custom home directory\n");
+    print(name, " -v        to show version number\n");
+    return 0;
+  }
+
+  const char *dir = argc == 2 ? parser.getArgv()[1] : std::getenv("HOME");
+  std::error_code ec;
+  if (!dir || !fs::is_directory(dir, ec)) {
+    std::cerr << "'" << (dir ? dir : "$HOME") << "' is not a directory.\n";
+    return 1;
+  }
+  paths.home_dir = cleanPath(dir); // "." stays valid from any other folder
+  return std::nullopt;
 }

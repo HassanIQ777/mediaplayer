@@ -1,445 +1,221 @@
 /* @MediaPlayer by HassanIQ777 */
 
-#include "ClipBoard.hpp"
 #include "helpers.hpp"
-#include "libutils/Input.hpp"
 #include "libutils/LoadingBar.hpp"
-#include "libutils/funcs.hpp"
-#include <algorithm>
-#include <csignal>
-#include <cstdio>
-#include <numeric> // std::iota
-#include <string>
-#include <vector>
 
-void printfiles(const std::vector<size_t> &indices,
-                const std::vector<std::string> &files, size_t from, size_t to,
-                size_t selected);
-
-int main(int argc, char *argv[]) {
-  Globals globals;
-  globals.delimiter = std::string(1, 0x1F);
-  CLIParser parser(argc, argv);
-
-  std::signal(SIGINT, SIGINT_handle);
-
-  bool isMobileDevice = (getenv("ANDROID_DATA") != nullptr);
-  bool launch_in_mpv = true;
-
-  parseArgs(parser, globals);
-  funcs::alternativeTerminal();
-  std::vector<std::string> v_loading_bar = {"⣾", "⣽", "⣻", "⢿",
-                                            "⡿", "⣟", "⣯", "⣷"};
-  Loadingbar::Spinner loading_bar{v_loading_bar, 100, "Fetching files"};
-
-  assignPaths(globals);
-  createFiles(globals);
-  globals.settings.loadOrCreate(globals.paths.settings);
-
-  const std::vector<std::string> exception_list =
-      File::readfile(globals.paths.exception_list);
-
-  const std::string home_folder = globals.paths.home_dir;
-  std::vector<std::string> full_paths;
-
-  try {
-    std::vector<std::string> contents =
-        exception_list.empty()
-            ? File::listfiles_recursive(home_folder)
-            : File::listfiles_recursive(home_folder, exception_list);
-
-    for (const auto &content : contents) {
-      if (File::isfile(content) && isMediaFile(content))
-        full_paths.push_back(content);
-    }
-  } catch (...) {
-    loading_bar.stop();
-    std::cerr << "\rError accessing: " << home_folder << "\n";
-    return -1;
-  }
-
-  if (full_paths.empty()) {
-    loading_bar.stop();
-    std::cerr << "\nNo media found in '" << home_folder << "'" << "\n";
-    funcs::restoreTerminal();
-    return -1;
-  }
-
-  full_paths = File::sortChronological(full_paths);
-
-  // Helper lambda to refresh file names based on full_paths
-  auto refreshFiles = [&](std::vector<std::string> &f_names,
-                          const std::vector<std::string> &paths) {
-    f_names.clear();
-    for (const auto &p : paths)
-      f_names.push_back(File::getFileName(p));
-  };
-
-  std::vector<std::string> files;
-  refreshFiles(files, full_paths);
-
-  std::vector<size_t> show_files_indices(files.size());
-  std::iota(show_files_indices.begin(), show_files_indices.end(), 0);
-
-  size_t from = 0;
-  size_t to =
-      std::min((size_t)globals.settings.columns, show_files_indices.size());
-  size_t selected = 0;
-  bool running = true;
-  bool is_alpha_sort = false;
-  bool should_refetch = false;
-
-  loading_bar.stop();
-
-  while (running) {
-    fflush(stdout);
-    funcs::clearTerminal();
-
-    if (globals.ui_state == UI_State::MAIN_MENU) {
-      printfiles(show_files_indices, files, from, to, selected);
-      std::cout << " [h] Help | [s] Search | [q] Quit";
-
-      std::string key = funcs::getKeyPress();
-
-      // NAVIGATION: Up
-      if (key == "\033[A" || key == "k") {
-        if (selected > 0) {
-          selected--;
-          if (selected < from) {
-            from--;
-            to--;
-          }
-        } else {
-          selected = show_files_indices.size() - 1;
-          to = show_files_indices.size();
-          from = (to > (size_t)globals.settings.columns)
-                     ? to - globals.settings.columns
-                     : 0;
-        }
-      }
-      // NAVIGATION: Down
-      else if (key == "\033[B" || key == "m") {
-        if (selected < show_files_indices.size() - 1) {
-          selected++;
-          if (selected >= to) {
-            from++;
-            to++;
-          }
-        } else {
-          selected = 0;
-          from = 0;
-          to = std::min((size_t)globals.settings.columns,
-                        show_files_indices.size());
-        }
-      }
-      // NAVIGATION: Page Up (j)
-      else if (key == "\033[D" || key == "j") {
-        size_t step = (size_t)globals.settings.columns;
-        selected = (selected > step) ? selected - step : 0;
-        from = (from > step) ? from - step : 0;
-        to = from + std::min(step, show_files_indices.size());
-      }
-      // NAVIGATION: Page Down (l)
-      else if (key == "\033[C" || key == "l") {
-        size_t step = (size_t)globals.settings.columns;
-        selected = std::min(selected + step, show_files_indices.size() - 1);
-        from = std::min(from + step, show_files_indices.size() - step);
-        if (show_files_indices.size() < step)
-          from = 0;
-        to = from + step;
-      } else if (key == "q" || key == "Q" || key[0] == '\033') {
-        fflush(stdin);
-        std::string confirm;
-        print("\nConfirm exit [y/N]?: ");
-        std::getline(std::cin, confirm);
-
-        if (funcs::lowercase(confirm) == "y") {
-          running = false;
-        }
-
-      }
-
-      // ACTION: Selection
-      else if (key == "\n" || key == " " || key == "/") {
-        if (show_files_indices.empty())
-          continue;
-        const std::string fp = full_paths[show_files_indices[selected]];
-
-        if (File::isfile(fp)) {
-          addToLatestMedia(globals, fp);
-          File::insertline(globals.paths.history,
-                           fp + globals.delimiter + funcs::currentTime(), 0);
-
-          if (isMobileDevice && isVideoFile(fp) && launch_in_mpv &&
-              !globals.settings.is_audio_only) {
-            const std::string command =
-                "am start -a android.intent.action.VIEW -d \"file://" + fp +
-                "\" -n is.xyz.mpv/.MPVActivity";
-            system(command.c_str());
-          } else {
-            funcs::clearTerminal();
-            print("Launching:\n");
-            fs::path path = fp;
-            print(path.remove_filename().string(), "\n");
-            print("└── ", File::getFileName(fp), "\n\n");
-
-            std::string command = "mpv \"" + fp + "\"";
-            if (globals.settings.is_audio_only) {
-              command += " --no-video";
-            }
-            system(command.c_str());
-
-            // after finishing:
-            if (isMobileDevice) {
-              const std::string msg =
-                  "Finished Playing " + File::getFileName(fp);
-              termuxSendToast(msg);
-            }
-          }
-        }
-      }
-
-      // HELP
-      else if (key == "h" || key == "H") {
-        print("\n");
-        print("Use arrow keys to move or skip pages\n");
-        if (isMobileDevice) {
-          print("[S] Share media\n");
-        }
-        print("[r] Reset\n");
-        print("[R] Restart (refetches files)\n");
-        print("[d] Delete selected media\n");
-        print("[f] Change sorting mode. Current Mode: ");
-        print((is_alpha_sort ? "Alphabetical" : "Chronological"), "\n");
-        print("[,] Settings Menu\n");
-        print("[.] Latest Media\n");
-        funcs::getKeyPress();
-      }
-
-      // ACTION: Search
-      else if (key == "s") {
-        print("\nSearch: ", color::A_ITALIC, color::A_BOLD, color::TXT_YELLOW);
-        std::string search_string;
-        std::getline(std::cin, search_string);
-        print(color::A_RESET);
-
-        if (search_string.size() == 0) {
-          continue;
-        }
-
-        search_string = funcs::lowercase(search_string);
-
-        show_files_indices.clear();
-        for (size_t i = 0; i < files.size(); i++) {
-          if (funcs::hasSequence(funcs::lowercase(full_paths[i]),
-                                 search_string)) {
-            show_files_indices.push_back(i);
-          }
-        }
-        selected = 0;
-        from = 0;
-        to = std::min((size_t)globals.settings.columns,
-                      show_files_indices.size());
-      }
-
-      else if (key == "S" && !isMobileDevice) {
-        print("\n");
-        try {
-          std::string uri = toFileUri(full_paths[show_files_indices[selected]]);
-          if (!File::isfile(full_paths[show_files_indices[selected]])) {
-            continue;
-          }
-          copyToClipboard(uri);
-          print("Copied: " + uri);
-        } catch (const std::exception &e) {
-          print(std::string("Clipboard failed: ") + e.what());
-        }
-        funcs::getKeyPress();
-      }
-
-      else if (key == "S" && isMobileDevice) {
-        const std::string fp = full_paths[show_files_indices[selected]];
-        funcs::printTimed("\nSharing " + fp + "\n", 5);
-        termuxShareFile(fp);
-      }
-
-      // Reset
-      else if (key == "r") {
-        show_files_indices.resize(files.size());
-        std::iota(show_files_indices.begin(), show_files_indices.end(), 0);
-        selected = 0;
-        from = 0;
-        to = std::min((size_t)globals.settings.columns,
-                      show_files_indices.size());
-      }
-
-      else if (key == "d") {
-        const std::string fp = full_paths[show_files_indices[selected]];
-
-        print("\nConfirm [Y/n]: ");
-        auto inp = Input::readline<std::string>();
-        if (inp == "n") {
-          continue;
-        } else {
-          auto status = File::removefile(fp);
-          if (status) {
-            should_refetch = true;
-          } else {
-            print("\nFailed to delete this file.\n");
-            funcs::getKeyPress();
-          }
-        }
-      }
-
-      else if (key == "f") { // Toggle Sort
-        is_alpha_sort = !is_alpha_sort;
-        print("\n");
-        Loadingbar::Spinner loading{v_loading_bar, 100,
-                                    "Sorting files " +
-                                        ((is_alpha_sort)
-                                             ? funcs::str("Alphabetically")
-                                             : funcs::str("Chronologically"))};
-        if (is_alpha_sort)
-          std::sort(full_paths.begin(), full_paths.end());
-        else
-          full_paths = File::sortChronological(full_paths);
-
-        refreshFiles(files, full_paths);
-        std::iota(show_files_indices.begin(), show_files_indices.end(), 0);
-      }
-
-      else if (key == ".") {
-        globals.ui_state = UI_State::LATEST_MEDIA;
-      }
-
-      else if (key == ",") {
-        globals.ui_state = UI_State::SETTINGS;
-      }
-
-      // Full Reset
-      else if (key == "R") {
-        print("\n");
-        Loadingbar::Spinner loading{v_loading_bar, 100, "Refetching files"};
-        full_paths.clear();
-        const std::vector<std::string> contents =
-            exception_list.empty()
-                ? File::listfiles_recursive(home_folder)
-                : File::listfiles_recursive(home_folder, exception_list);
-
-        for (const auto &content : contents) {
-          if (File::isfile(content) && isMediaFile(content))
-            full_paths.push_back(content);
-        }
-
-        full_paths = File::sortChronological(full_paths);
-        is_alpha_sort = false;
-        refreshFiles(files, full_paths);
-
-        show_files_indices.resize(files.size());
-        std::iota(show_files_indices.begin(), show_files_indices.end(), 0);
-
-        from = 0;
-        to = std::min((size_t)globals.settings.columns,
-                      show_files_indices.size());
-        selected = 0;
-      }
-
-      if (should_refetch){
-      	should_refetch = false;
-		size_t idx = show_files_indices[selected];
-		full_paths.erase(full_paths.begin() + idx);
-		show_files_indices.erase(show_files_indices.begin() + selected);
-		for (auto &i : show_files_indices) if (i > idx) --i; // the hole closes
-		selected = std::min(selected, show_files_indices.empty() ? 0 : show_files_indices.size() - 1);
-		if (selected < from) from = selected;
-		to = std::min(from + (size_t)globals.settings.columns, show_files_indices.size());
-      }
-    }
-
-    // ... Other states (LATEST MEDIA) ...
-    else if (globals.ui_state == UI_State::LATEST_MEDIA) {
-      std::vector<std::string> latest =
-          File::readfile(globals.paths.latest_media);
-      if (!latest.empty()) {
-        full_paths.clear();
-        for (auto &line : latest) {
-          auto parts = funcs::split(line, 0x1F);
-          if (!parts.empty() && File::isfile(parts[0]))
-            full_paths.push_back(parts[0]);
-        }
-        refreshFiles(files, full_paths);
-        show_files_indices.assign(files.size(), 0);
-        std::iota(show_files_indices.begin(), show_files_indices.end(), 0);
-        selected = 0;
-        from = 0;
-        to = std::min((size_t)globals.settings.columns,
-                      show_files_indices.size());
-      }
-      globals.ui_state = UI_State::MAIN_MENU;
-    }
-
-    // ... Other states (SETTINGS) ...
-    else if (globals.ui_state == UI_State::SETTINGS) {
-      from = 0;
-      to =
-          std::min((size_t)globals.settings.columns, show_files_indices.size());
-      selected = 0;
-      settingsMenu(globals);
-    }
-  }
-
-  funcs::restoreTerminal();
-
-  std::cout << "\n";
-  funcs::printCentered("Thanks for using Mediaplayer!\n");
-  funcs::printCentered("By HassanIQ777\n");
-}
-
-void printfiles(const std::vector<size_t> &indices,
-                const std::vector<std::string> &files, size_t from, size_t to,
-                size_t selected) {
+static void printFiles(const Browser &b, size_t rows) {
   using namespace color;
 
-  if (indices.empty()) {
-    std::cout << "No files available.\n";
-    return;
-  }
-
-  from = std::max(0UL, std::min(from, indices.size() - 1));
-  to = std::max(from, std::min(to, indices.size()));
-  selected = std::max(from, std::min(selected, to - 1));
-
-  std::string border;
   const size_t width = funcs::getTerminalWidth();
-  border.reserve(width);
+  std::string border;
   for (size_t i = 0; i < width; i++)
     border += BORDER_CHAR;
 
+  const size_t count = b.view.size();
   print(TXT_CYAN, A_BOLD);
-  std::string select_media = "Select media " + funcs::str(selected + 1) +
-                             " / " + funcs::str(indices.size()) + ":";
+  funcs::printLeftMiddleRight("Select media " +
+                                  std::to_string(count ? b.selected + 1 : 0) +
+                                  " / " + std::to_string(count) + ":",
+                              "", quickTime());
+  print(A_RESET, '\n', TXT_BLUE, border, A_RESET, '\n');
 
-  funcs::printLeftMiddleRight(select_media, "", quickTime());
-  std::cout << A_RESET << "\n" << TXT_BLUE << border << A_RESET << "\n";
+  if (count == 0)
+    print("No files available. Press [r] to reset.\n");
 
-  for (size_t i = from; i < to; i++) {
-    size_t file_index = indices[i];
-    std::string display_name =
-        trimStr(files[file_index], funcs::str(i + 1).length());
-    if (i == selected) {
-      std::cout << A_BOLD << TXT_YELLOW << i + 1 << A_RESET << " " << A_BOLD
-                << color::bg_rgb(80, 80, 80) << color::fg_rgb(120, 255, 120)
-                << display_name << A_RESET << "\n";
-    } else {
-      std::cout << TXT_YELLOW << i + 1 << A_RESET << " " << display_name
-                << "\n";
-    }
+  for (size_t i = b.top; i < std::min(b.top + rows, count); i++) {
+    const std::string number = std::to_string(i + 1);
+    const std::string name =
+        trimStr(b.library[b.view[i]].path.filename().string(), number.length());
+    if (i == b.selected)
+      print(A_BOLD, TXT_YELLOW, number, A_RESET, ' ', A_BOLD,
+            bg_rgb(80, 80, 80), fg_rgb(120, 255, 120), name, A_RESET, '\n');
+    else
+      print(TXT_YELLOW, number, A_RESET, ' ', name, '\n');
   }
 
-  if (to <= from) {
-    std::cout << "No files to display.\n";
-  }
-
-  std::cout << TXT_BLUE << border << A_RESET << std::endl;
+  print(TXT_BLUE, border, A_RESET, '\n');
 }
 
+static void rescan(Browser &browser, const Paths &paths) {
+  Loadingbar::Spinner spinner{
+      {"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"}, 100, "Fetching files"};
+  browser.library = scanMedia(paths);
+  browser.alpha = false;
+  browser.showAll();
+} // spinner stops itself here. Thanks, destructor
+
+static void play(const Globals &g, const fs::path &file, bool is_mobile) {
+  const std::string fp = file.string();
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec)) {
+    waitKey("\nThat file is gone. Press [R] to refetch.\n");
+    return;
+  }
+
+  addToLatestMedia(g.paths, fp);
+  File::insertline(g.paths.history, fp + DELIM + funcs::currentTime(), 0);
+
+  if (is_mobile && isVideoFile(file) && !g.settings.is_audio_only) {
+    if (run({"am", "start", "-a", "android.intent.action.VIEW", "-d",
+             toFileUri(fp), "-n", "is.xyz.mpv/.MPVActivity"}) != 0)
+      waitKey("\nCouldn't open the mpv app.\n");
+    return;
+  }
+
+  clearScreen();
+  print("Launching:\n", file.parent_path().string(), "/\n");
+  print("└── ", file.filename().string(), "\n\n");
+
+  std::vector<std::string> command{"mpv"};
+  if (g.settings.is_audio_only)
+    command.push_back("--no-video");
+  command.insert(command.end(), {"--", fp}); // "--": no more options
+
+  if (run(command) == 127)
+    waitKey("\nCouldn't launch mpv. Is it installed?\n");
+  else if (is_mobile)
+    termuxSendToast("Finished Playing " + file.filename().string());
+}
+
+static void printHelp(const Browser &b, bool is_mobile) {
+  print("\nUp/Down or k/m to move, Left/Right or j/l to skip pages\n");
+  print("[Enter/Space//] Play\n");
+  print("[s] Search\n");
+  print(is_mobile ? "[S] Share media\n" : "[S] Copy file URI\n");
+  print("[r] Reset\n");
+  print("[R] Restart (refetches files)\n");
+  print("[d] Delete selected media\n");
+  print("[f] Change sorting mode. Current Mode: ",
+        b.alpha ? "Alphabetical" : "Chronological", '\n');
+  print("[,] Settings Menu\n");
+  print("[.] Latest Media (most played)\n");
+  print("[q] Quit\n");
+  waitKey();
+}
+
+// returns false when the user wants out
+static bool handleKey(const std::string &key, Globals &g, Browser &b,
+                      bool is_mobile) {
+  const size_t rows = g.settings.columns;
+  const Media *media = b.current(); // may be nullptr!
+
+  if (key == "\033[A" || key == "k") {
+    b.move(-1);
+  } else if (key == "\033[B" || key == "m") {
+    b.move(+1);
+  } else if (key == "\033[D" || key == "j") {
+    b.page(-1, rows);
+  } else if (key == "\033[C" || key == "l") {
+    b.page(+1, rows);
+  } else if (key == "q" || key == "Q") {
+    return funcs::lowercase(prompt("\nConfirm exit [y/N]?: ")) != "y";
+  } else if (key == "h" || key == "H") {
+    printHelp(b, is_mobile);
+  } else if (key == "r") {
+    b.showAll();
+  } else if (key == "R") {
+    print('\n');
+    rescan(b, g.paths);
+  } else if (key == "f") {
+    b.alpha = !b.alpha;
+    b.sortView(); // sorts what you're looking at, search results included
+    b.selected = b.top = 0;
+  } else if (key == ",") {
+    g.ui_state = UI_State::SETTINGS;
+  } else if (key == ".") {
+    std::vector<std::string> latest;
+    for (const auto &[path, count] :
+         byPlayCount(readPlayCounts(g.paths.latest_media)))
+      latest.push_back(path);
+    if (latest.empty())
+      waitKey("\nNothing played yet.\n");
+    else
+      b.showOnly(latest);
+  } else if (key == "s") {
+    print('\n', color::A_ITALIC, color::A_BOLD, color::TXT_YELLOW);
+    const std::string needle = funcs::lowercase(prompt("Search: "));
+    print(color::A_RESET);
+    if (!needle.empty())
+      b.search(needle, g.paths.home_dir);
+  } else if (!media) {
+    return true; // everything below needs a selected file
+  } else if (key == "\n" || key == " " || key == "/") {
+    play(g, media->path, is_mobile);
+  } else if (key == "S" && is_mobile) {
+    print("\nSharing ", media->path.string(), '\n');
+    termuxShareFile(media->path.string());
+  } else if (key == "S") {
+    try {
+      const std::string uri = toFileUri(media->path.string());
+      copyToClipboard(uri);
+      waitKey("\nCopied: " + uri);
+    } catch (const std::exception &e) {
+      waitKey(std::string("\nClipboard failed: ") + e.what());
+    }
+  } else if (key == "d") {
+    const std::string answer =
+        prompt("\nDelete '" + media->path.filename().string() + "'? [y/N]: ");
+    if (funcs::lowercase(answer) != "y")
+      return true; // deleting takes a clear yes
+    std::error_code ec;
+    if (fs::remove(media->path, ec))
+      b.forgetCurrent(); // `media` dangles from here on
+    else
+      waitKey("\nFailed to delete this file.\n");
+  }
+  return true;
+}
+
+int main(int argc, char *argv[]) try {
+  Globals globals;
+  if (const auto code = parseArgs(CLIParser(argc, argv), globals.paths))
+    return *code;
+
+  if (!isatty(STDIN_FILENO)) { // otherwise EOF makes the main loop spin forever
+    std::cerr << "Mediaplayer needs an interactive terminal.\n";
+    return 1;
+  }
+
+  const bool is_mobile = std::getenv("ANDROID_DATA") != nullptr;
+  Browser browser;
+  bool found_media = false;
+
+  { // everything in this block runs on the alternate screen
+    const TerminalGuard terminal;
+    std::signal(SIGINT, SIGINT_handle); // after the guard saved the settings
+
+    assignPaths(globals.paths);
+    createFiles(globals.paths);
+    globals.settings.loadOrCreate(globals.paths.settings);
+    rescan(browser, globals.paths);
+
+    found_media = !browser.library.empty();
+    bool running = found_media;
+    while (running && !std::feof(stdin)) {
+      clearScreen();
+      if (globals.ui_state == UI_State::SETTINGS) {
+        settingsMenu(globals);
+        continue;
+      }
+
+      browser.follow(globals.settings.columns);
+      printFiles(browser, globals.settings.columns);
+      print(" [h] Help | [s] Search | [q] Quit");
+      std::cout.flush();
+
+      running = handleKey(funcs::getKeyPress(), globals, browser, is_mobile);
+    }
+  } // terminal restored; anything printed from here on stays visible
+
+  if (!found_media) {
+    std::cerr << "No media found in " << globals.paths.home_dir << '\n';
+    return 1;
+  }
+
+  print('\n');
+  funcs::printCentered("Thanks for using Mediaplayer!\n");
+  funcs::printCentered("By HassanIQ777\n");
+} catch (const std::exception &e) { // function-try-block: the safety net
+  std::cerr << "\nMediaplayer crashed: " << e.what() << '\n';
+  return 1;
+}

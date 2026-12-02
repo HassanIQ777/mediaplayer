@@ -4,30 +4,40 @@
 
 #include "json.hpp"
 #include "libutils/funcs.hpp"
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
-const std::string BORDER_CHAR = "─";
+namespace fs = std::filesystem;
 using funcs::print;
 using json = nlohmann::json;
 
-struct Paths // files and dirs
-{
-  std::string home_dir, mediaplayer_dir, exception_list, history, latest_media,
+inline const std::string BORDER_CHAR = "─";
+inline constexpr char DELIM =
+    '\x1F'; // ASCII "unit separator", finally employed
+
+struct Paths { // files and dirs
+  fs::path home_dir, mediaplayer_dir, exception_list, history, latest_media,
       settings;
 };
 
-enum class UI_State { MAIN_MENU, SETTINGS, LATEST_MEDIA };
+enum class UI_State { MAIN_MENU, SETTINGS };
 
 struct Settings {
+  static constexpr long long MAX_COLUMNS = 1000;
+
   size_t columns = 15;
   bool is_audio_only = false;
 
-  static Settings defaults() { return Settings{}; }
-
   static Settings fromJson(const json &j) {
-    Settings s = defaults(); // start from defaults
-    s.columns = j.value("columns", s.columns);
+    Settings s; // starts from the defaults
+    // read as SIGNED, so -1 in the file doesn't become 18 quintillion
+    const long long wanted =
+        j.value("columns", static_cast<long long>(s.columns));
+    s.columns = static_cast<size_t>(std::clamp(wanted, 1LL, MAX_COLUMNS));
     s.is_audio_only = j.value("is_audio_only", s.is_audio_only);
     return s;
   }
@@ -36,59 +46,31 @@ struct Settings {
     return json{{"columns", columns}, {"is_audio_only", is_audio_only}};
   }
 
-  void save(const std::string &filepath) {
-    // Make sure parent dirs exist first
-    std::filesystem::create_directories(
-        std::filesystem::path(filepath).parent_path());
-
+  void save(const fs::path &filepath) const {
     std::ofstream file(filepath);
-    if (!file.is_open())
-      throw std::runtime_error("save(): couldn't open file: " + filepath);
-
-    file << toJson().dump(4);
-
-    if (!file.good())
-      throw std::runtime_error("save(): write failed for: " + filepath);
+    file << toJson().dump(4) << std::flush;
+    if (!file)
+      throw std::runtime_error("save(): couldn't write " + filepath.string());
   }
 
-  // Returns true if it had to create the file (useful for "first run" logic)
-  bool loadOrCreate(const std::string &filepath) {
-    namespace fs = std::filesystem;
-
-    if (!fs::exists(filepath)) {
-      *this = defaults();
-      save(filepath);
-      return true;
+  // missing or broken file => write the defaults back
+  void loadOrCreate(const fs::path &filepath) {
+    if (std::ifstream file(filepath); file) {
+      try {
+        *this = fromJson(json::parse(file));
+        return;
+      } catch (const json::exception &) {
+      }
     }
-
-    std::ifstream file(filepath);
-    if (!file.is_open())
-      throw std::runtime_error("load(): couldn't open file: " + filepath);
-
-    json data;
-    try {
-      file >> data; // parsing happens here
-      *this = fromJson(data);
-    } catch (const json::exception &e) {
-
-      *this = defaults();
-      save(filepath);
-      return true;
-    }
-
-    return false;
+    *this = Settings{};
+    save(filepath);
   }
 };
 
 struct Globals {
+  static constexpr const char *VERSION = "26.12.2";
+
   Paths paths;
   UI_State ui_state = UI_State::MAIN_MENU;
-  std::string VERSION = "26.11.13";
-  std::string delimiter;
   Settings settings;
 };
-
-void settingsMenu(Globals &globals);
-void parseSettingsMenuOption(Globals &globals, const std::string &option_str);
-
-void setColumns(Globals &globals);
