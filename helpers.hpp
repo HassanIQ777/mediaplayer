@@ -6,7 +6,6 @@
 #include "libutils/CLIParser.hpp"
 #include "libutils/File.hpp"
 #include "libutils/Random.hpp"
-#include "libutils/Timer.hpp"
 #include "libutils/color.hpp"
 #include "libutils/funcs.hpp"
 #include "shuffle.hpp"
@@ -381,6 +380,23 @@ inline void setColumns(Globals &g) {
   g.settings.save(g.paths.settings);
 }
 
+inline void setMaxDuration(Globals &g) {
+  const std::string input = prompt("\n\nNew max duration (in seconds):\n> ");
+
+  size_t amount = 0;
+  const char *last = input.data() + input.size();
+  const auto [end, ec] = std::from_chars(input.data(), last, amount);
+
+  // from_chars: no exceptions, no sneaky "-1", no accepting "12abc"
+  if (ec != std::errc{} || end != last || amount < 60) {
+    waitKey("Canceled: enter a number from 60 to infinity.");
+    return;
+  }
+
+  g.settings.max_duration = amount;
+  g.settings.save(g.paths.settings);
+}
+
 inline void settingsMenu(Globals &g) {
   using namespace color;
   printLogo();
@@ -392,7 +408,8 @@ inline void settingsMenu(Globals &g) {
   item("1", "Columns: ", g.settings.columns);
   item("2", "Audio only: ", g.settings.is_audio_only ? "Yes" : "No");
   item("3", "Infinite shuffle: ", g.settings.loop_shuffle ? "Yes" : "No");
-  item("4", "Clear latest media history");
+  item("4", "Max shuffle media duration: ", g.settings.max_duration, "s");
+  item("9", "Clear latest media history");
   print('\n');
   item(",", "Go Back");
 
@@ -414,7 +431,11 @@ inline void settingsMenu(Globals &g) {
     g.settings.save(g.paths.settings);
   }
 
-  else if (option == "4") {
+  if (option == "4") {
+    setMaxDuration(g);
+  }
+
+  else if (option == "9") {
     File::writefile(g.paths.latest_media, {});
     waitKey("\nCleared latest media file.\n");
   }
@@ -472,7 +493,8 @@ inline void shuffleMenu(Globals &g, Browser &b) {
   for (const auto &media : tmp) {
     const float duration =
         getMediaLength(media.path.string()); // how long the media is in seconds
-    if (!isAudioFile(media.path) || duration < 60 || duration >= 60 * 10) {
+    if (!isAudioFile(media.path) || duration < 60 ||
+        duration > g.settings.max_duration) {
       continue;
     }
     shuffled.push_back(media);
