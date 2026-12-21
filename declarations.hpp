@@ -5,6 +5,7 @@
 #include "json.hpp"
 #include "libutils/funcs.hpp"
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -32,6 +33,8 @@ struct Settings {
   bool is_audio_only = false;
   // whether shuffling infinitely loops
   bool loop_shuffle = false;
+  // maximum allowed media duration in shuffle mode
+  size_t max_duration = 600; // 10 minutes
 
   static Settings fromJson(const json &j) {
     Settings s; // starts from the defaults
@@ -41,13 +44,15 @@ struct Settings {
     s.columns = static_cast<size_t>(std::clamp(wanted, 1LL, MAX_COLUMNS));
     s.is_audio_only = j.value("is_audio_only", s.is_audio_only);
     s.loop_shuffle = j.value("loop_shuffle", s.loop_shuffle);
+    s.max_duration = j.value("max_duration", s.max_duration);
     return s;
   }
 
   json toJson() const {
     return json{{"columns", columns},
                 {"is_audio_only", is_audio_only},
-                {"loop_shuffle", loop_shuffle}};
+                {"loop_shuffle", loop_shuffle},
+                {"max_duration", max_duration}};
   }
 
   void save(const fs::path &filepath) const {

@@ -5,20 +5,27 @@
 #include "declarations.hpp"
 #include "libutils/CLIParser.hpp"
 #include "libutils/File.hpp"
+#include "libutils/Random.hpp"
+#include "libutils/Timer.hpp"
 #include "libutils/color.hpp"
+#include "libutils/funcs.hpp"
+#include "shuffle.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <csignal>
+#include <cstdio>
 #include <map>
 #include <numeric>
 #include <optional>
+#include <poll.h>
 #include <set>
 #include <string_view>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include <vector>
 
 // ──────────────────────────────  Terminal  ──────────────────────────────
 
@@ -417,11 +424,87 @@ inline void settingsMenu(Globals &g) {
   }
 }
 
-inline void shuffleMenu(Globals &g) {
+inline void shuffledPlay(const Globals &g, const fs::path &file) {
+  const std::string fp = file.string();
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec)) {
+    waitKey("\nThat file is gone. Press [R] to refetch.\n");
+    return;
+  }
+
+  File::insertline(g.paths.history, fp + DELIM + funcs::currentTime(), 0);
+
+  print("Chose: ", file.stem().string(), "\n\n");
+  std::vector<std::string> command{"mpv"};
+  if (g.settings.is_audio_only)
+    command.push_back("--no-video");
+  command.insert(command.end(), {"--", fp}); // "--": no more options
+
+  if (run(command) == 127)
+    waitKey("\nCouldn't launch mpv. Is it installed?\n");
+}
+
+// true if a key is hit within `wait`
+inline bool keyPressedWithin(std::chrono::milliseconds wait) {
+  termios old{};
+  tcgetattr(STDIN_FILENO, &old);
+  termios raw = old;
+  raw.c_lflag &= ~(ICANON | ECHO);          // any key counts, no Enter, no echo
+  tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw); // exorcise keys pressed earlier
+
+  pollfd p{STDIN_FILENO, POLLIN, 0};
+  bool hit = ::poll(&p, 1, static_cast<int>(wait.count())) > 0;
+
+  tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); // restore + swallow the key
+  return hit;
+}
+
+inline void shuffleMenu(Globals &g, Browser &b) {
   using namespace color;
-  print(A_BOLD);
-  funcs::printLeftMiddleRight("", "Shuffle Mode", quickTime());
-  print(A_RESET, '\n');
+  using namespace std::chrono_literals;
+
+  if (!g.settings.loop_shuffle) {
+    g.ui_state = UI_State::MAIN_MENU;
+  }
+
+  std::vector<Media> shuffled, tmp = b.library;
+
+  for (const auto &media : tmp) {
+    const float duration =
+        getMediaLength(media.path.string()); // how long the media is in seconds
+    if (!isAudioFile(media.path) || duration < 60 || duration >= 60 * 10) {
+      continue;
+    }
+    shuffled.push_back(media);
+  }
+  Random::shuffle(shuffled); // shuffles shuffled
+
+  const int size = shuffled.size();
+  int i = size;
+  while (i-- > 0) {
+    clearScreen();
+    print(A_BOLD);
+    funcs::printLeftMiddleRight(funcs::str(-i + size) + "/" + funcs::str(size),
+                                "Shuffle Mode", quickTime());
+    print(A_RESET, '\n');
+
+    if (i == size - 1) {
+      print("Started shuffling.\n\n"); // print only once
+    }
+    shuffledPlay(g, shuffled[i].path);
+    if (i == 0) { // no need to wait
+      g.ui_state = UI_State::MAIN_MENU;
+      break;
+    }
+    print("\nWaiting 5 seconds...\n");
+    print("Note: Press anything now to quit shuffle mode.\n");
+
+    if (keyPressedWithin(5s)) {
+      g.ui_state = UI_State::MAIN_MENU;
+      break;
+    }
+  }
+  print("\nFinished shuffling.\n");
 }
 
 // ───────────────────────────────  Startup  ──────────────────────────────

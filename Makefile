@@ -61,7 +61,7 @@ debug: $(BINDIR)/$(TARGET)
 # Link step
 $(BINDIR)/$(TARGET): $(OBJS) $(LIB_TARGET)
 	@mkdir -p $(BINDIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $(OBJS) $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -lavformat -lavutil -lavcodec -o $@ $(OBJS) $(LIB_TARGET)
 	@echo "Built -> $@"
 
 # Compile rules

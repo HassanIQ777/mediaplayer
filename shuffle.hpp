@@ -3,9 +3,11 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/log.h>
 }
 
 namespace fs = std::filesystem;
@@ -13,17 +15,28 @@ namespace fs = std::filesystem;
 // returns bitrate.
 // unit is bits/sec (bps).
 // returns -1 on failure.
-inline int getBitrate(const std::string &filepath) {
-  int bitrate;
-  AVFormatContext *fmt = nullptr;
-  if (avformat_open_input(&fmt, filepath.c_str(), nullptr, nullptr) != 0) {
+inline int64_t getBitrate(const std::string &filepath) {
+  // RAII: the context closes itself on every return path, no leaks.
+  AVFormatContext *raw = nullptr;
+  if (avformat_open_input(&raw, filepath.c_str(), nullptr, nullptr) != 0)
     return -1;
-  }
 
-  avformat_find_stream_info(fmt, nullptr);
-  bitrate = fmt->bit_rate;
+  std::unique_ptr<AVFormatContext, void (*)(AVFormatContext *)> fmt(
+      raw, [](AVFormatContext *c) { avformat_close_input(&c); });
 
-  return bitrate;
+  if (avformat_find_stream_info(fmt.get(), nullptr) < 0)
+    return -1;
+
+  // Happy path: container knows its own bitrate.
+  if (fmt->bit_rate > 0)
+    return fmt->bit_rate;
+
+  // Fallback: bits = file size * 8, seconds = duration / AV_TIME_BASE.
+  const int64_t size = fmt->pb ? avio_size(fmt->pb) : -1;
+  if (size > 0 && fmt->duration > 0 && fmt->duration != AV_NOPTS_VALUE)
+    return size * 8 * AV_TIME_BASE / fmt->duration;
+
+  return -1; // truly mysterious file; FFmpeg shrugs, so do we
 }
 
 // returns media duration in seconds.

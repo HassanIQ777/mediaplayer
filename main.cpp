@@ -1,9 +1,9 @@
 /* @MediaPlayer by HassanIQ777 */
 
+#include "ClipBoard.hpp"
 #include "declarations.hpp"
 #include "helpers.hpp"
 #include "libutils/LoadingBar.hpp"
-#include "ClipBoard.hpp"
 
 static void printFiles(const Browser &b, size_t rows) {
   using namespace color;
@@ -80,8 +80,8 @@ static void play(const Globals &g, const fs::path &file, bool is_mobile) {
 }
 
 static void printHelp(const Browser &b, bool is_mobile) {
-  print("\nUp/Down or k/m to move, Left/Right or j/l to skip pages\n");
-  print("[Enter/Space//] Play\n");
+  print("\nUp/Down to move, Left/Right to skip pages\n");
+  print("[Enter/Space/Slash] Play\n");
   print("[s] Search\n");
   print(is_mobile ? "[S] Share media\n" : "[S] Copy file URI\n");
   print("[r] Reset\n");
@@ -102,13 +102,13 @@ static bool handleKey(const std::string &key, Globals &g, Browser &b,
   const size_t rows = g.settings.columns;
   const Media *media = b.current(); // may be nullptr!
 
-  if (key == "\033[A" || key == "k") {
+  if (key == "\033[A") {
     b.move(-1);
-  } else if (key == "\033[B" || key == "m") {
+  } else if (key == "\033[B") {
     b.move(+1);
-  } else if (key == "\033[D" || key == "j") {
+  } else if (key == "\033[D") {
     b.page(-1, rows);
-  } else if (key == "\033[C" || key == "l") {
+  } else if (key == "\033[C") {
     b.page(+1, rows);
   } else if (key == "q" || key == "Q") {
     return funcs::lowercase(prompt("\nConfirm exit [y/N]?: ")) != "y";
@@ -139,7 +139,7 @@ static bool handleKey(const std::string &key, Globals &g, Browser &b,
   else if (key == "m") {
     g.ui_state = UI_State::SHUFFLE_MODE;
   }
-  
+
   else if (key == "s") {
     print('\n', color::A_ITALIC, color::A_BOLD, color::TXT_YELLOW);
     const std::string needle = funcs::lowercase(prompt("Search: "));
@@ -176,6 +176,8 @@ static bool handleKey(const std::string &key, Globals &g, Browser &b,
 }
 
 int main(int argc, char *argv[]) try {
+  av_log_set_level(AV_LOG_ERROR); // hide ffmpeg warnings/info, keep real errors
+
   Globals globals;
   if (const auto code = parseArgs(CLIParser(argc, argv), globals.paths))
     return *code;
@@ -208,7 +210,7 @@ int main(int argc, char *argv[]) try {
       }
 
       if (globals.ui_state == UI_State::SHUFFLE_MODE) {
-        shuffleMenu(globals);
+        shuffleMenu(globals, browser);
         continue;
       }
 
@@ -233,3 +235,8 @@ int main(int argc, char *argv[]) try {
   std::cerr << "\nMediaplayer crashed: " << e.what() << '\n';
   return 1;
 }
+
+/* TODO:
+ 1.
+
+*/
