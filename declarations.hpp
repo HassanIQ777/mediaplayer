@@ -34,7 +34,7 @@ struct Settings {
   // whether shuffling infinitely loops
   bool loop_shuffle = false;
   // maximum allowed media duration in shuffle mode
-  size_t max_duration = 600; // 10 minutes
+  size_t max_duration = 10; // 10 minutes
 
   static Settings fromJson(const json &j) {
     Settings s; // starts from the defaults

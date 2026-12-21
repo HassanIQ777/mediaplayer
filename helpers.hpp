@@ -381,15 +381,15 @@ inline void setColumns(Globals &g) {
 }
 
 inline void setMaxDuration(Globals &g) {
-  const std::string input = prompt("\n\nNew max duration (in seconds):\n> ");
+  const std::string input = prompt("\n\nNew max duration (in minutes):\n> ");
 
   size_t amount = 0;
   const char *last = input.data() + input.size();
   const auto [end, ec] = std::from_chars(input.data(), last, amount);
 
   // from_chars: no exceptions, no sneaky "-1", no accepting "12abc"
-  if (ec != std::errc{} || end != last || amount < 60) {
-    waitKey("Canceled: enter a number from 60 to infinity.");
+  if (ec != std::errc{} || end != last || amount < 1) {
+    waitKey("Canceled: enter a number from 1 to infinity.");
     return;
   }
 
@@ -408,7 +408,7 @@ inline void settingsMenu(Globals &g) {
   item("1", "Columns: ", g.settings.columns);
   item("2", "Audio only: ", g.settings.is_audio_only ? "Yes" : "No");
   item("3", "Infinite shuffle: ", g.settings.loop_shuffle ? "Yes" : "No");
-  item("4", "Max shuffle media duration: ", g.settings.max_duration, "s");
+  item("4", "Max shuffle media duration: ", g.settings.max_duration, " min");
   item("9", "Clear latest media history");
   print('\n');
   item(",", "Go Back");
@@ -494,7 +494,7 @@ inline void shuffleMenu(Globals &g, Browser &b) {
     const float duration =
         getMediaLength(media.path.string()); // how long the media is in seconds
     if (!isAudioFile(media.path) || duration < 60 ||
-        duration > g.settings.max_duration) {
+        duration > (g.settings.max_duration * 60)) {
       continue;
     }
     shuffled.push_back(media);
