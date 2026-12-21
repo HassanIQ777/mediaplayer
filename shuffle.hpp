@@ -1,5 +1,4 @@
-// shuffle mode
-// i want to know how to find the bitrate of a media file in C++
+// shuffle.hpp
 
 #pragma once
 
@@ -15,7 +14,7 @@ namespace fs = std::filesystem;
 // unit is bits/sec (bps).
 // returns -1 on failure.
 inline int getBitrate(const std::string &filepath) {
-  int bitrate = 0;
+  int bitrate;
   AVFormatContext *fmt = nullptr;
   if (avformat_open_input(&fmt, filepath.c_str(), nullptr, nullptr) != 0) {
     return -1;

@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include "ClipBoard.hpp"
 #include "declarations.hpp"
 #include "libutils/CLIParser.hpp"
 #include "libutils/File.hpp"
@@ -98,7 +97,7 @@ inline int run(std::vector<std::string> args) {
 }
 
 inline void termuxSendToast(const std::string &message) {
-  run({"termux-toast", "-s", "-g", "top", "-b", "#33FFFFFF", "-c", "yellow",
+  run({"termux-toast", "-s", "-g", "top", "-b", "#33ffff", "-c", "yellow",
        message});
 }
 
@@ -125,8 +124,11 @@ inline bool hasExtension(const fs::path &file,
 inline bool isVideoFile(const fs::path &f) {
   return hasExtension(f, VIDEO_EXTENSIONS);
 }
+inline bool isAudioFile(const fs::path &f) {
+  return hasExtension(f, AUDIO_EXTENSIONS);
+}
 inline bool isMediaFile(const fs::path &f) {
-  return isVideoFile(f) || hasExtension(f, AUDIO_EXTENSIONS);
+  return isVideoFile(f) || isAudioFile(f);
 }
 
 struct Media {
@@ -294,8 +296,9 @@ inline std::map<std::string, size_t> readPlayCounts(const fs::path &file) {
 inline std::vector<std::pair<std::string, size_t>>
 byPlayCount(const std::map<std::string, size_t> &plays) {
   std::vector<std::pair<std::string, size_t>> items(plays.begin(), plays.end());
-  std::stable_sort(items.begin(), items.end(),
-                   [](const auto &a, const auto &b) { return a.second > b.second; });
+  std::stable_sort(
+      items.begin(), items.end(),
+      [](const auto &a, const auto &b) { return a.second > b.second; });
   return items;
 }
 
@@ -379,9 +382,10 @@ inline void settingsMenu(Globals &g) {
   const auto item = [](const char *key, const auto &...text) {
     print(TXT_YELLOW, key, ") ", TXT_CYAN, text..., A_RESET, '\n');
   };
-  item("1", "Set columns = ", g.settings.columns);
-  item("2", "Audio only = ", g.settings.is_audio_only ? "true" : "false");
-  item("3", "Clear latest media history");
+  item("1", "Columns: ", g.settings.columns);
+  item("2", "Audio only: ", g.settings.is_audio_only ? "Yes" : "No");
+  item("3", "Infinite shuffle: ", g.settings.loop_shuffle ? "Yes" : "No");
+  item("4", "Clear latest media history");
   print('\n');
   item(",", "Go Back");
 
@@ -391,15 +395,33 @@ inline void settingsMenu(Globals &g) {
   const std::string option = funcs::getKeyPress();
   if (option == "1") {
     setColumns(g);
-  } else if (option == "2") {
+  }
+
+  else if (option == "2") {
     g.settings.is_audio_only = !g.settings.is_audio_only;
     g.settings.save(g.paths.settings);
-  } else if (option == "3") {
+  }
+
+  else if (option == "3") {
+    g.settings.loop_shuffle = !g.settings.loop_shuffle;
+    g.settings.save(g.paths.settings);
+  }
+
+  else if (option == "4") {
     File::writefile(g.paths.latest_media, {});
     waitKey("\nCleared latest media file.\n");
-  } else if (option == ",") {
+  }
+
+  else if (option == ",") {
     g.ui_state = UI_State::MAIN_MENU;
   }
+}
+
+inline void shuffleMenu(Globals &g) {
+  using namespace color;
+  print(A_BOLD);
+  funcs::printLeftMiddleRight("", "Shuffle Mode", quickTime());
+  print(A_RESET, '\n');
 }
 
 // ───────────────────────────────  Startup  ──────────────────────────────

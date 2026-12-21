@@ -9,7 +9,6 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace fs = std::filesystem;
 using funcs::print;
@@ -24,13 +23,15 @@ struct Paths { // files and dirs
       settings;
 };
 
-enum class UI_State { MAIN_MENU, SETTINGS };
+enum class UI_State { MAIN_MENU, SETTINGS, SHUFFLE_MODE };
 
 struct Settings {
   static constexpr long long MAX_COLUMNS = 1000;
 
   size_t columns = 15;
   bool is_audio_only = false;
+  // whether shuffling infinitely loops
+  bool loop_shuffle = false;
 
   static Settings fromJson(const json &j) {
     Settings s; // starts from the defaults
@@ -39,11 +40,14 @@ struct Settings {
         j.value("columns", static_cast<long long>(s.columns));
     s.columns = static_cast<size_t>(std::clamp(wanted, 1LL, MAX_COLUMNS));
     s.is_audio_only = j.value("is_audio_only", s.is_audio_only);
+    s.loop_shuffle = j.value("loop_shuffle", s.loop_shuffle);
     return s;
   }
 
   json toJson() const {
-    return json{{"columns", columns}, {"is_audio_only", is_audio_only}};
+    return json{{"columns", columns},
+                {"is_audio_only", is_audio_only},
+                {"loop_shuffle", loop_shuffle}};
   }
 
   void save(const fs::path &filepath) const {
@@ -68,7 +72,7 @@ struct Settings {
 };
 
 struct Globals {
-  static constexpr const char *VERSION = "26.12.2";
+  static constexpr const char *VERSION = "26.12.21";
 
   Paths paths;
   UI_State ui_state = UI_State::MAIN_MENU;

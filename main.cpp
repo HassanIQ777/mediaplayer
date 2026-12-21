@@ -1,7 +1,9 @@
 /* @MediaPlayer by HassanIQ777 */
 
+#include "declarations.hpp"
 #include "helpers.hpp"
 #include "libutils/LoadingBar.hpp"
+#include "ClipBoard.hpp"
 
 static void printFiles(const Browser &b, size_t rows) {
   using namespace color;
@@ -89,6 +91,7 @@ static void printHelp(const Browser &b, bool is_mobile) {
         b.alpha ? "Alphabetical" : "Chronological", '\n');
   print("[,] Settings Menu\n");
   print("[.] Latest Media (most played)\n");
+  print("[m] Start shuffle mode\n");
   print("[q] Quit\n");
   waitKey();
 }
@@ -131,7 +134,13 @@ static bool handleKey(const std::string &key, Globals &g, Browser &b,
       waitKey("\nNothing played yet.\n");
     else
       b.showOnly(latest);
-  } else if (key == "s") {
+  }
+  // shuffle mode
+  else if (key == "m") {
+    g.ui_state = UI_State::SHUFFLE_MODE;
+  }
+  
+  else if (key == "s") {
     print('\n', color::A_ITALIC, color::A_BOLD, color::TXT_YELLOW);
     const std::string needle = funcs::lowercase(prompt("Search: "));
     print(color::A_RESET);
@@ -198,6 +207,11 @@ int main(int argc, char *argv[]) try {
         continue;
       }
 
+      if (globals.ui_state == UI_State::SHUFFLE_MODE) {
+        shuffleMenu(globals);
+        continue;
+      }
+
       browser.follow(globals.settings.columns);
       printFiles(browser, globals.settings.columns);
       print(" [h] Help | [s] Search | [q] Quit");
@@ -205,7 +219,7 @@ int main(int argc, char *argv[]) try {
 
       running = handleKey(funcs::getKeyPress(), globals, browser, is_mobile);
     }
-  } // terminal restored; anything printed from here on stays visible
+  } // terminal restored; anything printed from here on is visible
 
   if (!found_media) {
     std::cerr << "No media found in " << globals.paths.home_dir << '\n';
@@ -215,7 +229,7 @@ int main(int argc, char *argv[]) try {
   print('\n');
   funcs::printCentered("Thanks for using Mediaplayer!\n");
   funcs::printCentered("By HassanIQ777\n");
-} catch (const std::exception &e) { // function-try-block: the safety net
+} catch (const std::exception &e) { // function-try-block
   std::cerr << "\nMediaplayer crashed: " << e.what() << '\n';
   return 1;
 }
