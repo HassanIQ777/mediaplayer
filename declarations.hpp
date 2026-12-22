@@ -77,7 +77,7 @@ struct Settings {
 };
 
 struct Globals {
-  static constexpr const char *VERSION = "26.12.21";
+  static constexpr const char *VERSION = "26.12.22";
 
   Paths paths;
   UI_State ui_state = UI_State::MAIN_MENU;
