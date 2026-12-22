@@ -4,6 +4,8 @@
 #include "declarations.hpp"
 #include "helpers.hpp"
 #include "libutils/LoadingBar.hpp"
+#include "libutils/funcs.hpp"
+#include <sys/wait.h>
 
 static void printFiles(const Browser &b, size_t rows) {
   using namespace color;
@@ -210,7 +212,12 @@ int main(int argc, char *argv[]) try {
       }
 
       if (globals.ui_state == UI_State::SHUFFLE_MODE) {
-        shuffleMenu(globals, browser);
+        int ok = shuffleMenu(globals, browser);
+        if (!ok) {
+          print("Nothing to shuffle. Try increasing the max shuffle media "
+                "duration in settings.\n");
+          waitKey();
+        }
         continue;
       }
 

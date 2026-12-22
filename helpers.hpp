@@ -455,7 +455,6 @@ inline void shuffledPlay(const Globals &g, const fs::path &file) {
 
   File::insertline(g.paths.history, fp + DELIM + funcs::currentTime(), 0);
 
-  print("Chose: ", file.stem().string(), "\n\n");
   std::vector<std::string> command{"mpv"};
   if (g.settings.is_audio_only)
     command.push_back("--no-video");
@@ -480,7 +479,7 @@ inline bool keyPressedWithin(std::chrono::milliseconds wait) {
   return hit;
 }
 
-inline void shuffleMenu(Globals &g, Browser &b) {
+inline int shuffleMenu(Globals &g, Browser &b) {
   using namespace color;
   using namespace std::chrono_literals;
 
@@ -513,11 +512,24 @@ inline void shuffleMenu(Globals &g, Browser &b) {
     if (i == size - 1) {
       print("Started shuffling.\n\n"); // print only once
     }
+    if (i < size - 1) {
+      print("Previous: ", shuffled[i + 1].path.stem(), "\n");
+    }
+
+    print("Current : ", shuffled[i].path.stem(), "\n");
+
+    if (i > 0) {
+      print("Next    : ", shuffled[i - 1].path.stem(), "\n");
+    }
+
+    print("\n");
     shuffledPlay(g, shuffled[i].path);
+
     if (i == 0) { // no need to wait
       g.ui_state = UI_State::MAIN_MENU;
       break;
     }
+
     print("\nWaiting 5 seconds...\n");
     print("Note: Press anything now to quit shuffle mode.\n");
 
@@ -527,6 +539,7 @@ inline void shuffleMenu(Globals &g, Browser &b) {
     }
   }
   print("\nFinished shuffling.\n");
+  return size;
 }
 
 // ───────────────────────────────  Startup  ──────────────────────────────
